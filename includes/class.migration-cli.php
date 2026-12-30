@@ -52,7 +52,10 @@ if ( defined( 'WP_CLI' ) && WP_CLI ) {
             
             WP_CLI::success( "Total $total users found." );
 
-            $headers = ['ID', 'user_login', 'user_email', 'user_pass', 'display_name', 'roles', 'capabilities'];
+            global $wpdb;
+            $cap_key = $wpdb->get_blog_prefix() . 'capabilities';
+
+            $headers = ['ID', 'user_login', 'user_email', 'user_pass', 'display_name', 'user_nicename', 'user_url', 'user_registered', 'roles', 'capabilities'];
             $meta_keys = [];
 
             foreach ( $users as $user ) {
@@ -75,8 +78,11 @@ if ( defined( 'WP_CLI' ) && WP_CLI ) {
                     $user->user_email,
                     $user->user_pass,
                     $user->display_name,
+                    $user->user_nicename,
+                    $user->user_url,
+                    $user->user_registered,
                     implode( ',', $user->roles ),
-                    maybe_serialize( get_user_meta( $user->ID, 'wp_capabilities', true ) ),
+                    maybe_serialize( get_user_meta( $user->ID, $cap_key, true ) ),
                 ];
 
                 foreach ( $meta_keys as $key ) {
@@ -135,6 +141,10 @@ if ( defined( 'WP_CLI' ) && WP_CLI ) {
 
             fclose( $handle );
 
+            global $wpdb;
+            $cap_key      = $wpdb->get_blog_prefix() . 'capabilities';
+            $core_columns = ['ID', 'user_login', 'user_email', 'user_pass', 'display_name', 'user_nicename', 'user_url', 'user_registered', 'roles', 'capabilities'];
+
             $imported = 0;
             $skipped = 0;
             $conflicts = [];
@@ -155,47 +165,70 @@ if ( defined( 'WP_CLI' ) && WP_CLI ) {
                     continue;
                 }
 
+                // The login and email must be free too, or WordPress ends up with duplicates.
+                if ( username_exists( $data['user_login'] ) || email_exists( $data['user_email'] ) ) {
+                    WP_CLI::warning( "Skipped {$data['user_login']}: that login or email already belongs to another user." );
+                    $skipped++;
+                    continue;
+                }
+
                 if ( $dry_run ) {
                     WP_CLI::log( "DRY RUN: Would import user ID {$data['ID']} - {$data['user_login']}" );
                     $imported++;
                     continue;
                 }
 
-                $user_id = wp_insert_user( [
-                    'ID'            => $data['ID'],
-                    'user_login'    => $data['user_login'],
-                    'user_email'    => $data['user_email'],
-                    'user_pass'     => wp_generate_password( 32 ),
-                    'display_name'  => $data['display_name'],
-                ] );
+                // wp_insert_user() treats a given ID as an update of an existing user and refuses
+                // an ID that does not exist yet, so insert the row directly to keep the original ID.
+                $inserted = $wpdb->insert(
+                    $wpdb->users,
+                    [
+                        'ID'              => (int) $data['ID'],
+                        'user_login'      => $data['user_login'],
+                        'user_pass'       => $data['user_pass'],
+                        'user_nicename'   => ! empty( $data['user_nicename'] ) ? $data['user_nicename'] : sanitize_title( $data['user_login'] ),
+                        'user_email'      => $data['user_email'],
+                        'user_url'        => isset( $data['user_url'] ) ? $data['user_url'] : '',
+                        'user_registered' => ! empty( $data['user_registered'] ) ? $data['user_registered'] : current_time( 'mysql', true ),
+                        'display_name'    => $data['display_name'],
+                    ],
+                    [ '%d', '%s', '%s', '%s', '%s', '%s', '%s', '%s' ]
+                );
 
-                if ( is_wp_error( $user_id ) ) {
-                    WP_CLI::warning( "Failed to import {$data['user_login']} - " . $user_id->get_error_message() );
+                if ( false === $inserted ) {
+                    WP_CLI::warning( "Failed to import {$data['user_login']} - " . $wpdb->last_error );
                     $skipped++;
                     continue;
                 }
 
-                global $wpdb;
-                $wpdb->update( $wpdb->users, [ 'user_pass' => $data['user_pass'] ], [ 'ID' => $user_id ] );
+                $user_id = (int) $data['ID'];
+                clean_user_cache( $user_id );
 
-                $user = new WP_User( $user_id );
-                foreach ( $user_roles as $role ) {
-                    if ( $role ) {
-                        $user->add_role( trim( $role ) );
-                    }
-                }
-
-                if ( isset( $data['capabilities'] ) ) {
-                    update_user_meta( $user_id, 'wp_capabilities', maybe_unserialize( $data['capabilities'] ) );
-                }
-
+                // Restore the remaining meta first, so roles and capabilities set below win.
                 foreach ( $headers as $key ) {
-                    if ( in_array( $key, ['ID', 'user_login','user_email','user_pass','display_name','roles','capabilities'] ) ) {
+                    if ( in_array( $key, $core_columns, true ) ) {
                         continue;
                     }
-                    $val = maybe_unserialize( $data[ $key ] );
-                    update_user_meta( $user_id, $key, $val );
+                    if ( ! isset( $data[ $key ] ) || '' === $data[ $key ] ) {
+                        continue;
+                    }
+                    update_user_meta( $user_id, $key, maybe_unserialize( $data[ $key ] ) );
                 }
+
+                $user = new WP_User( $user_id );
+                $user->set_role( '' );
+                foreach ( $user_roles as $role ) {
+                    $role = trim( $role );
+                    if ( $role ) {
+                        $user->add_role( $role );
+                    }
+                }
+
+                if ( ! empty( $data['capabilities'] ) ) {
+                    update_user_meta( $user_id, $cap_key, maybe_unserialize( $data['capabilities'] ) );
+                }
+
+                clean_user_cache( $user_id );
 
                 echo "\rImported: $counter of $total";
                 $imported++;
@@ -213,10 +246,7 @@ if ( defined( 'WP_CLI' ) && WP_CLI ) {
                 }
                 fclose( $fp );
 
-                WP_CLI::confirm( "Importing conflicted users from conflicts.csv. Continue?" );
-                $assoc_args['file'] = $conflict_file;
-                unset( $assoc_args['dry-run'] );
-                $this->import( $args, $assoc_args );
+                WP_CLI::warning( count( $conflicts ) . " users were not imported because their ID is already taken on this site. They are listed in $conflict_file." );
             }
         }
     }
